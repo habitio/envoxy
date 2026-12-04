@@ -88,8 +88,29 @@ _COOKIE_RE = re.compile(
     % _MAX_VALUE,
     re.IGNORECASE,
 )
+_SCHEMES = r"(?:Bearer|Basic|Digest|Token)"
+_SEP_RE = re.compile(r"\s*[:=]\s*")
+# Quoted value; quotes may be escaped (JSON inside a JSON string) and the
+# value may contain escaped quotes.
+_QVAL_RE = re.compile(
+    r"(?P<q>\\?['\"])(?:(?P<scheme>%s)\s+)?(?P<v>(?:\\.|[^'\"\\\n\x1b]){1,%d}?)(?P=q)"
+    % (_SCHEMES, _MAX_VALUE),
+    re.IGNORECASE,
+)
+_UVAL_RE = re.compile(
+    r"(?:(?P<scheme>%s)\s+)?(?P<v>[^\s'\",;&})\]\x1b]{1,%d})" % (_SCHEMES, _MAX_VALUE),
+    re.IGNORECASE,
+)
+_PWVAL_RE = re.compile(
+    r"(?P<v>[^\s'\",;&})\]\x1b\\](?:(?![ \t]+[\w.-]+[ \t]*[:=])[^'\",;&})\]\n\x1b\\]){0,%d})"
+    % _MAX_VALUE
+)
 _PARTIAL_RE = re.compile(r"^\S{1,4}\*\*\*\S{1,4}$")
 _SECRET_CHARS_RE = re.compile(r"[0-9+/=._~-]")
+
+
+def _is_key_char(c):
+    return c.isalnum() or c in "_.-"
 
 
 def _looks_like_secret(value):
@@ -205,36 +226,19 @@ class Redactor:
         self._word_set = set(words)
         self._word_needles = tuple(words)
 
-        self._kv_re = self._pw_re = None
-        if words:
-            # Optional backslash before quotes: also matches JSON that was itself
-            # embedded in a JSON string ({\"password\": \"x\"}).
-            key = (
-                r"(?P<pre>(?<![\w.-])(?P<q1>\\?['\"]?)(?P<key>[\w.-]{0,64}?(?:%s)[\w.-]{0,64})(?P=q1)\s*[:=]\s*)"
-                % ("|".join(re.escape(w) for w in words))
-            )
-            self._kv_re = re.compile(
-                key
-                + r"(?:(?P<q2>\\?['\"])(?:(?P<scheme1>Bearer|Basic|Digest|Token)\s+)?"
-                r"(?P<qv>(?:\\.|[^'\"\\\n\x1b]){1,%d}?)(?P=q2)"
-                r"|(?:(?P<scheme2>Bearer|Basic|Digest|Token)\s+)?(?P<uv>[^\s'\",;&})\]\x1b]{1,%d}))"
-                % (_MAX_VALUE, _MAX_VALUE),
-                re.IGNORECASE,
-            )
-        if self.password_words:
-            # Unquoted password values may contain spaces: mask up to the next
-            # delimiter instead of the next blank.
-            self._pw_re = re.compile(
-                r"(?P<pre>(?<![\w.-])(?P<key>[\w.-]{0,64}?(?:%s)[\w.-]{0,64})\s*[:=][ \t]*)"
-                r"(?P<val>[^\s'\",;&})\]\x1b\\][^'\",;&})\]\n\x1b\\]{0,%d})"
-                % ("|".join(re.escape(w) for w in self.password_words), _MAX_VALUE),
-                re.IGNORECASE,
-            )
+        # Keyword hits are found first (one fast scan); key, separator and value
+        # are then parsed only around each hit. Matching "any key containing a
+        # word" in one regex is O(len * words * 64) and took ~65 ms per 250 KB.
+        self._word_re = (
+            re.compile("|".join(re.escape(w) for w in words), re.IGNORECASE)
+            if words
+            else None
+        )
 
     # -- helpers ----------------------------------------------------------
 
     def _is_masked(self, value):
-        if value == "***" or value.startswith("[REDACTED:"):
+        if value == "***" or value.startswith("[REDACTED"):
             return True
         return self.mode == "partial" and bool(_PARTIAL_RE.match(value))
 
@@ -269,46 +273,121 @@ class Redactor:
 
     # -- substitutions ----------------------------------------------------
 
-    def _sub_kv(self, m):
-        key = m.group("key")
-        if self._skip_key(key):
-            return m.group(0)
+    def _kv_value(self, text, start, key):
+        """Parse the value after ``key=``/``key:`` at ``start``.
 
-        quoted = m.group("q2") is not None
-        value = m.group("qv") if quoted else m.group("uv")
-        scheme = m.group("scheme1") if quoted else m.group("scheme2")
-
-        if value.lower() in _SKIP_VALUES or self._is_masked(value) or len(value) < 3:
-            return m.group(0)
+        Returns ``(end, replacement)`` or ``None`` when nothing must be masked.
+        """
         is_password = self._is_password_key(key)
+
+        m = _QVAL_RE.match(text, start)
+        if m:
+            value, scheme, q = m.group("v"), m.group("scheme"), m.group("q")
+            if (
+                value.lower() in _SKIP_VALUES
+                or self._is_masked(value)
+                or len(value) < 3
+            ):
+                return None
+            masked = "***" if is_password else self._token_mask(value)
+            return m.end(), q + (scheme + " " if scheme else "") + masked + q
+
+        if is_password:
+            # Unquoted passwords may contain spaces: mask up to the next
+            # delimiter or the next "key=" (libpq DSN: password=x host=db).
+            m = _PWVAL_RE.match(text, start)
+            if not m:
+                return None
+            value = m.group("v")
+            stripped = value.rstrip()
+            if (
+                len(stripped) < 3
+                or stripped.lower() in _SKIP_VALUES
+                or self._is_masked(stripped)
+            ):
+                return None
+            return m.end(), "***" + value[len(stripped) :]
+
+        m = _UVAL_RE.match(text, start)
+        if not m:
+            return None
+        value, scheme = m.group("v"), m.group("scheme")
+        if value.lower() in _SKIP_VALUES or self._is_masked(value) or len(value) < 3:
+            return None
         # Free-text "token: user not found" is prose, not a credential.
-        if (
-            not quoted
-            and not scheme
-            and not is_password
-            and not _looks_like_secret(value)
-        ):
-            return m.group(0)
+        if not scheme and not _looks_like_secret(value):
+            return None
+        return m.end(), (scheme + " " if scheme else "") + self._token_mask(value)
 
-        q = m.group("q2") or ""
-        masked = "***" if is_password else self._token_mask(value)
-        prefix = m.group("pre") + q
-        if scheme:
-            prefix += scheme + " "
-        return prefix + masked + q
+    def _word_hits(self, text):
+        """(start, end) of every keyword occurrence, in order.
 
-    def _sub_pw(self, m):
-        if self._skip_key(m.group("key")):
-            return m.group(0)
-        value = m.group("val")
-        stripped = value.rstrip()
-        if (
-            len(stripped) < 3
-            or stripped.lower() in _SKIP_VALUES
-            or self._is_masked(stripped)
-        ):
-            return m.group(0)
-        return m.group("pre") + "***" + value[len(stripped) :]
+        str.find on the lowercased text runs in C and is ~15x faster than a
+        case-insensitive regex alternation. lower() can change the length of a
+        few non-ASCII strings (e.g. "İ"); then positions would shift, so fall
+        back to the regex.
+        """
+        lower = text.lower()
+        if len(lower) != len(text):
+            return [m.span() for m in self._word_re.finditer(text)]
+        hits = []
+        for word in self._words:
+            size = len(word)
+            i = lower.find(word)
+            while i != -1:
+                hits.append((i, i + size))
+                i = lower.find(word, i + 1)
+        hits.sort()
+        return hits
+
+    def _redact_kv(self, text):
+        n = len(text)
+        out = []
+        last = pos = 0
+        for hs, he in self._word_hits(text):
+            if hs < pos:
+                continue
+            # expand the hit to the whole key name
+            ks = hs
+            while ks > 0 and hs - ks < 64 and _is_key_char(text[ks - 1]):
+                ks -= 1
+            ke = he
+            while ke < n and ke - he < 64 and _is_key_char(text[ke]):
+                ke += 1
+            if (ks > 0 and _is_key_char(text[ks - 1])) or (
+                ke < n and _is_key_char(text[ke])
+            ):
+                pos = ke  # key longer than the 64-char window: not a field name
+                continue
+            # optional quotes around the key, possibly escaped (\"key\")
+            q1 = ""
+            if ks > 0 and text[ks - 1] in "'\"":
+                q1 = text[ks - 1]
+                if ks > 1 and text[ks - 2] == "\\":
+                    q1 = "\\" + q1
+                if not text.startswith(q1, ke):
+                    q1 = ""
+            sep = _SEP_RE.match(text, ke + len(q1))
+            if not sep:
+                pos = ke
+                continue
+            vstart = sep.end()
+            key = text[ks:ke]
+            if self._skip_key(key):
+                pos = vstart
+                continue
+            found = self._kv_value(text, vstart, key)
+            if found is None:
+                pos = vstart  # keep scanning inside the value
+                continue
+            vend, replacement = found
+            out.append(text[last:vstart])
+            out.append(replacement)
+            last = pos = vend
+        if not out:
+            return text
+        out.append(text[last:])
+        return "".join(out)
 
     def _sub_cookie(self, m):
         value = m.group("val")
@@ -349,10 +428,8 @@ class Redactor:
             out = _URL_RE.sub(self._sub_url, out)
         if "cookie" in lower:
             out = _COOKIE_RE.sub(self._sub_cookie, out)
-        if self._kv_re is not None and any(w in lower for w in self._word_needles):
-            out = self._kv_re.sub(self._sub_kv, out)
-            if self._pw_re is not None:
-                out = self._pw_re.sub(self._sub_pw, out)
+        if self._word_re is not None and any(w in lower for w in self._word_needles):
+            out = self._redact_kv(out)
         if "bearer" in lower or "basic" in lower or "digest" in lower:
             out = _SCHEME_RE.sub(self._sub_scheme, out)
         if "eyJ" in text:

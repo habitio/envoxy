@@ -448,3 +448,48 @@ class TestStdlibCoverage:
         redaction.install_logging_redaction()
         rec = logging.getLogRecordFactory()("t", logging.INFO, __file__, 1, "%d", ("x",), None)
         assert rec.msg == "%d" and rec.args == ("x",)
+
+
+class TestRealWorld:
+    def test_libpq_dsn_keeps_host_and_port(self, r):
+        out = r.redact(
+            "connect failed: dbname=exampledb user=example_user password=Example-Pass1 "
+            "host=db.example.test port=5432"
+        )
+        assert out == (
+            "connect failed: dbname=exampledb user=example_user password=*** "
+            "host=db.example.test port=5432"
+        )
+
+    def test_already_masked_by_other_tools(self, r):
+        for text in ('"Authorization": "[REDACTED]"', "http://example_user:[REDACTED]@couchdb.example.test:5984"):
+            assert r.redact(text) == text
+
+    def test_gateway_debug_log(self, r):
+        # url \n payload \n headers, as payment gateway clients log them
+        sig = "ZXhhbXBsZS1zaWduYXR1cmUtbm90LWEtcmVhbC1vbmU="
+        client_id = "00000000-0000-4000-8000-0000000000c1"
+        text = (
+            "create_purchase::payload:: https://gateway.example.test/v2/payments/abc/purchase\n"
+            "{'customerPhone': '000#000000000', 'merchant': {'terminalId': 12345}}\n"
+            f"{{'X-Client-Id': '{client_id}', 'Authorization': 'Digest {sig}'}}"
+        )
+        out = r.redact(text)
+        hide(out, sig)
+        assert client_id in out and "000#000000000" in out and "12345" in out
+
+    def test_non_ascii_text_falls_back_to_regex(self, r):
+        # lower() changes the length of "İ": positions must not shift
+        out = r.redact("İstanbul İİ user password=hunter22 token=abcdef1234567890")
+        hide(out, "hunter22", "abcdef1234567890")
+        assert out.startswith("İstanbul İİ user password=***")
+
+    def test_large_payload_with_secret_is_fast(self, r):
+        body = ",".join(
+            f'{{"id": "{i:08x}", "email": "u{i}@x.io", "amount": {i}.5}}' for i in range(3000)
+        )
+        text = '{"items": [' + body + '], "access_token": "abcdef1234567890abcdef"}'
+        t = time.perf_counter()
+        out = r.redact(text)
+        assert time.perf_counter() - t < 0.03  # was ~65 ms with the single-regex scan
+        hide(out, "abcdef1234567890abcdef")

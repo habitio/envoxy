@@ -14,8 +14,10 @@ automatic redactor before they are written. It is **enabled by default**.
 
 It recognises JSON (also JSON escaped inside another JSON string), Python `repr` of
 dicts, `key=value`, `key: value`, query strings and header lines. Unquoted password
-values are masked up to the next delimiter (`,` `;` `&` `}` `]` or end of line), so
-values with spaces do not leak.
+values are masked up to the next delimiter (`,` `;` `&` `}` `]`, end of line) or the
+next `key=` (libpq DSNs: `password=x host=db port=5432` keeps `host`/`port`), so values
+with spaces do not leak. Values already masked by other tools (`[REDACTED]`) are left
+as they are.
 
 Left untouched, to keep logs searchable:
 
