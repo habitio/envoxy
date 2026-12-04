@@ -20,7 +20,7 @@ jobs:
 
       - name: Install dependencies
         run: |
-          pip install ruff pylint
+          pip install ruff==0.15.12 pylint
 
       - name: Run Ruff
         run: |
