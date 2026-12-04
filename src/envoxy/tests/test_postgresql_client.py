@@ -11,9 +11,8 @@ class DummyCursor:
         self._closed = False
         self._data = [{"id": 1}]
         self.rowcount = 1
-
-    self.last_query = None
-    self.last_params = None
+        self.last_query = None
+        self.last_params = None
 
     def execute(self, *args, **kwargs):
         if args and args[0] == "SELECT 1":
@@ -178,3 +177,67 @@ def test_create_table_and_trigger(client_instance):
             delattr(c._thread_local_data, "conn")
         except Exception:
             pass
+
+
+# --- query() returns psycopg2 native temporal types (backward compatible with <=0.6.21)
+
+def _temporal_row():
+    from datetime import date, datetime, timezone
+    from decimal import Decimal
+
+    return {
+        "d": date(2026, 11, 26),
+        "ts": datetime(2026, 11, 26, 10, 0, 0, 123000),  # TIMESTAMP (naive)
+        "tstz": datetime(2026, 8, 26, 16, 1, 56, 76000, tzinfo=timezone.utc),  # TIMESTAMPTZ
+        "amount": Decimal("75.50"),
+        "name": "x",
+    }
+
+
+def test_query_keeps_native_date_and_datetime(client_instance):
+    from datetime import date, datetime
+
+    from dateutil.relativedelta import relativedelta
+
+    cursor = client_instance._instances["pg"]["conn_pool"]._conn._cursor
+    cursor._data = [_temporal_row()]
+
+    rows = client_instance.query("pg", "SELECT d, ts, tstz, amount, name FROM t")
+
+    assert rows == [_temporal_row()]
+    row = rows[0]
+    assert type(row["d"]) is date
+    assert type(row["ts"]) is datetime
+    assert type(row["tstz"]) is datetime
+    # Callers written for <=0.6.21 rely on date arithmetic and comparisons.
+    assert row["d"] + relativedelta(months=1) == date(2026, 12, 26)
+    assert row["ts"] < datetime(2026, 12, 1)
+
+
+def test_query_rows_serialize_to_platform_format():
+    import json
+
+    from envoxy.utils.encoders import EnvoxyJsonEncoder, envoxy_json_dumps
+
+    expected = {
+        "d": "2026-11-26",
+        "ts": "2026-11-26T10:00:00.123+0000",
+        "tstz": "2026-08-26T16:01:56.076+0000",
+        "amount": 75.5,
+        "name": "x",
+    }
+
+    assert json.loads(envoxy_json_dumps(_temporal_row())) == expected
+    assert json.loads(json.dumps(_temporal_row(), cls=EnvoxyJsonEncoder)) == expected
+
+
+def test_query_rows_serialize_aware_non_utc_datetime_to_utc():
+    import json
+    from datetime import datetime, timedelta, timezone
+
+    from envoxy.utils.encoders import envoxy_json_dumps
+
+    lisbon_summer = timezone(timedelta(hours=1))
+    row = {"ts": datetime(2026, 8, 26, 17, 1, 56, 76000, tzinfo=lisbon_summer)}
+
+    assert json.loads(envoxy_json_dumps(row)) == {"ts": "2026-08-26T16:01:56.076+0000"}
