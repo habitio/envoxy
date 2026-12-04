@@ -75,9 +75,7 @@ _SKIP_VALUES = {"", "none", "null", "true", "false", "nan"}
 _FALSY = {"0", "false", "no", "off"}
 _MODES = ("hash", "partial", "full")
 
-_JWT_RE = re.compile(
-    r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*"
-)
+_JWT_RE = re.compile(r"\beyJ[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]{8,}\.[A-Za-z0-9_-]*")
 _SCHEME_RE = re.compile(
     r"\b(?P<scheme>Bearer|Basic|Digest)(?P<sp>\s+)(?P<val>[A-Za-z0-9._~+/=-]{8,})"
 )
@@ -110,7 +108,9 @@ def _as_bool(cfg, key, default, warnings):
         return bool(value)
     if isinstance(value, str):
         return value.strip().lower() not in _FALSY
-    warnings.append("log.redact.%s=%r is not a boolean: using %r" % (key, value, default))
+    warnings.append(
+        "log.redact.%s=%r is not a boolean: using %r" % (key, value, default)
+    )
     return default
 
 
@@ -119,7 +119,9 @@ def _as_list(cfg, key, warnings):
     if value is None:
         return []
     if isinstance(value, str):
-        warnings.append("log.redact.%s should be a list: treating %r as one item" % (key, value))
+        warnings.append(
+            "log.redact.%s should be a list: treating %r as one item" % (key, value)
+        )
         return [value]
     if isinstance(value, (list, tuple, set)):
         items = [v for v in value if isinstance(v, str) and v]
@@ -135,7 +137,9 @@ def _as_int(cfg, key, default, low, high, warnings):
     try:
         return max(low, min(int(value), high))
     except (TypeError, ValueError):
-        warnings.append("log.redact.%s=%r is not an integer: using %r" % (key, value, default))
+        warnings.append(
+            "log.redact.%s=%r is not an integer: using %r" % (key, value, default)
+        )
         return default
 
 
@@ -156,7 +160,9 @@ class Redactor:
 
         self.mode = cfg.get("mode", "hash")
         if self.mode not in _MODES:
-            self.warnings.append("log.redact.mode=%r is invalid: using 'hash'" % (self.mode,))
+            self.warnings.append(
+                "log.redact.mode=%r is invalid: using 'hash'" % (self.mode,)
+            )
             self.mode = "hash"
         self.keep = _as_int(cfg, "keep", 4, 1, 4, self.warnings)
         self.salt = str(cfg.get("salt") or "")
@@ -165,14 +171,18 @@ class Redactor:
 
         self.password_words = list(() if replace else _PASSWORD_WORDS)
         self.token_words = list(() if replace else _TOKEN_WORDS)
-        self.headers = {
-            h.lower() for h in (() if replace else _DEFAULT_HEADERS)
-        } | {h.lower() for h in _as_list(cfg, "extra_headers", self.warnings)}
+        self.headers = {h.lower() for h in (() if replace else _DEFAULT_HEADERS)} | {
+            h.lower() for h in _as_list(cfg, "extra_headers", self.warnings)
+        }
         self.allow_keys = {
             k.lower() for k in (() if replace else _DEFAULT_ALLOW_KEYS)
         } | {k.lower() for k in _as_list(cfg, "allow_keys", self.warnings)}
-        self.token_words += [k.lower() for k in _as_list(cfg, "extra_keys", self.warnings)]
-        self.token_words += [k.lower() for k in _as_list(cfg, "extra_token_keys", self.warnings)]
+        self.token_words += [
+            k.lower() for k in _as_list(cfg, "extra_keys", self.warnings)
+        ]
+        self.token_words += [
+            k.lower() for k in _as_list(cfg, "extra_token_keys", self.warnings)
+        ]
         self.password_words += [
             k.lower() for k in _as_list(cfg, "extra_password_keys", self.warnings)
         ]
@@ -184,7 +194,8 @@ class Redactor:
                 self.extra_patterns.append(re.compile(pattern))
             except re.error as e:
                 self.warnings.append(
-                    "invalid log.redact.extra_patterns entry %r ignored: %s" % (pattern, e)
+                    "invalid log.redact.extra_patterns entry %r ignored: %s"
+                    % (pattern, e)
                 )
 
         words = sorted(
@@ -198,8 +209,9 @@ class Redactor:
         if words:
             # Optional backslash before quotes: also matches JSON that was itself
             # embedded in a JSON string ({\"password\": \"x\"}).
-            key = r"(?P<pre>(?<![\w.-])(?P<q1>\\?['\"]?)(?P<key>[\w.-]{0,64}?(?:%s)[\w.-]{0,64})(?P=q1)\s*[:=]\s*)" % (
-                "|".join(re.escape(w) for w in words)
+            key = (
+                r"(?P<pre>(?<![\w.-])(?P<q1>\\?['\"]?)(?P<key>[\w.-]{0,64}?(?:%s)[\w.-]{0,64})(?P=q1)\s*[:=]\s*)"
+                % ("|".join(re.escape(w) for w in words))
             )
             self._kv_re = re.compile(
                 key
@@ -270,7 +282,12 @@ class Redactor:
             return m.group(0)
         is_password = self._is_password_key(key)
         # Free-text "token: user not found" is prose, not a credential.
-        if not quoted and not scheme and not is_password and not _looks_like_secret(value):
+        if (
+            not quoted
+            and not scheme
+            and not is_password
+            and not _looks_like_secret(value)
+        ):
             return m.group(0)
 
         q = m.group("q2") or ""
@@ -291,7 +308,7 @@ class Redactor:
             or self._is_masked(stripped)
         ):
             return m.group(0)
-        return m.group("pre") + "***" + value[len(stripped):]
+        return m.group("pre") + "***" + value[len(stripped) :]
 
     def _sub_cookie(self, m):
         value = m.group("val")
