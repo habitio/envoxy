@@ -21,7 +21,7 @@ jobs:
           python-version: "3.12"
 
       - name: Install Ruff
-        run: pip install ruff
+        run: pip install ruff==0.15.12
 
       - name: Run Ruff check
         run: ruff check src/ --output-format=github
