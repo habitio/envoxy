@@ -322,3 +322,129 @@ class TestLogIntegration:
         text = "\n".join(["a"] * 50 + ["password=hunter2"] + ["b"] * 50)
         logs.Log.info(text, max_lines=10)
         hide(sink[0], "hunter2")
+
+
+class TestLeaks:
+    @pytest.mark.parametrize(
+        "text,secret",
+        [
+            # JSON embedded in a JSON string / repr
+            ('{\\"password\\": \\"hunter22\\"}', "hunter22"),
+            ('cdata: "{\\"access_token\\": \\"abcdef1234567890\\"}"', "abcdef1234567890"),
+            # escaped quote inside the value
+            ('{"password": "ab\\"cd123"}', "cd123"),
+            # unquoted value with spaces
+            ("password=my secret phrase", "secret phrase"),
+            ("password: long secret phrase, user=bob", "secret phrase"),
+            # "@" inside a URL password
+            ("postgres://u:p@ss@db:5432/x", "p@ss"),
+            # a real password that contains "***"
+            ('{"password": "a***b"}', "a***b"),
+        ],
+    )
+    def test_masked(self, r, text, secret):
+        hide(r.redact(text), secret)
+
+    def test_unquoted_password_keeps_following_fields(self, r):
+        out = r.redact("password=hunter2&user=bob")
+        assert out == "password=***&user=bob"
+
+    def test_url_with_at_in_password_keeps_host(self, r):
+        assert r.redact("postgres://u:p@ss@db:5432/x") == "postgres://u:***@db:5432/x"
+
+
+class TestShortSecrets:
+    def test_short_token_not_hashed(self, r):
+        # a 6-digit OTP hash is brute-forced instantly
+        assert r.redact('{"token": "123456"}') == '{"token": "***"}'
+
+    def test_long_token_still_hashed_for_correlation(self, r):
+        assert "[REDACTED:len=16:" in r.redact('{"token": "abcdef1234567890"}')
+
+
+class TestFalsePositives:
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "Basic configuration loaded for distributor",
+            "Digest calculation finished successfully",
+            "Invalid token: user not found",
+            "payment_token_id=00000000-0000-4000-8000-000000000001",
+            "{'secret_question_id': 12345}",
+            '{"api_key_ids": ["a1", "b2"]}',
+        ],
+    )
+    def test_untouched(self, r, text):
+        assert r.redact(text) == text
+
+    def test_session_id_is_still_masked(self, r):
+        # explicit word: not exempted by the *_id rule
+        hide(r.redact('{"session_id": "abcdef1234567890"}'), "abcdef1234567890")
+
+    def test_basic_credentials_still_masked(self, r):
+        hide(r.redact("Basic dXNlcjpwYXNzd29yZA=="), "dXNlcjpwYXNzd29yZA")
+
+    def test_mapping_skips_id_keys(self, r):
+        out = r.redact_mapping({"payment_token_id": "id-0001", "token": "abcdef1234567890"})
+        assert out["payment_token_id"] == "id-0001"
+        hide(str(out), "abcdef1234567890")
+
+
+class TestConfigRobustness:
+    @pytest.mark.parametrize(
+        "cfg",
+        [
+            {"keep": "abc"},
+            {"mode": "nope"},
+            {"extra_keys": 5},
+            {"extra_patterns": [None, 3]},
+            "not-a-dict",
+        ],
+    )
+    def test_bad_config_never_raises(self, cfg):
+        rd = Redactor(cfg)
+        assert rd.warnings
+        hide(rd.redact('{"password": "hunter2"}'), "hunter2")
+
+    def test_enabled_string_false_disables(self):
+        text = "Bearer abcdefghijkl"
+        assert Redactor({"enabled": "false"}).redact(text) == text
+
+    def test_string_instead_of_list_is_one_key_not_chars(self):
+        rd = Redactor({"extra_keys": "card_number"})
+        assert rd.redact("user_id=12345 name=bob") == "user_id=12345 name=bob"
+        hide(rd.redact('{"card_number": "4111111111111111"}'), "4111111111111111")
+
+    def test_get_redactor_survives_broken_config(self, monkeypatch):
+        monkeypatch.setattr(redaction, "_load_config", lambda: {"keep": object()})
+        redaction.reset()
+        hide(redaction.get_redactor().redact('{"password": "hunter2"}'), "hunter2")
+        redaction.reset()
+
+
+class TestStdlibCoverage:
+    def test_handler_added_after_install_is_redacted(self):
+        import io
+
+        redaction.configure({})
+        redaction.install_logging_redaction()
+        lg = logging.getLogger("redact-late-handler")
+        lg.propagate = False
+        buf = io.StringIO()
+        lg.addHandler(logging.StreamHandler(buf))
+        lg.setLevel(logging.INFO)
+        lg.info("password=%s", "hunter2")
+        lg.error("token %s", {"access_token": "abcdef1234567890"})
+        hide(buf.getvalue(), "hunter2", "abcdef1234567890")
+
+    def test_extra_with_flag_name_does_not_crash(self):
+        redaction.install_logging_redaction()
+        lg = logging.getLogger("redact-extra")
+        lg.addHandler(logging.NullHandler())
+        lg.propagate = False
+        lg.warning("hello", extra={"user": "bob"})
+
+    def test_bad_format_args_left_for_logging_to_report(self):
+        redaction.install_logging_redaction()
+        rec = logging.getLogRecordFactory()("t", logging.INFO, __file__, 1, "%d", ("x",), None)
+        assert rec.msg == "%d" and rec.args == ("x",)

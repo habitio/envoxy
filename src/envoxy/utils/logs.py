@@ -7,8 +7,11 @@ except ImportError:
 
     class DefaultLog:
         def log(self, text):
-            # Already redacted by Log.format_log/Log.system: skip RedactingFilter
-            logger.debug(text, extra={"envoxy_redacted": True})
+            # Already redacted by Log.format_log/Log.system; redaction is
+            # idempotent, so the stdlib record factory passing over it is harmless.
+            # (No extra={"envoxy_redacted": ...}: the factory sets that attribute
+            # and makeRecord raises KeyError when extra overwrites it.)
+            logger.debug(text)
 
         @property
         def opt(self):
@@ -23,6 +26,13 @@ import multiprocessing
 from inspect import getframeinfo, stack
 from .config import Config
 from .redaction import get_redactor, install_logging_redaction
+
+# Redact stdlib logging (all loggers/handlers, also in Celery workers and other
+# processes that do not boot through envoxyd). Honours log.redact.enabled.
+try:
+    install_logging_redaction()
+except Exception:
+    pass
 
 _host = socket.gethostname()
 
