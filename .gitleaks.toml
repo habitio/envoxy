@@ -1,0 +1,21 @@
+# Gitleaks configuration: default rules plus narrow, reviewed exceptions.
+# Add an exception only for values that are known not to be secrets.
+
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Known non-secrets"
+# Redaction unit tests: every token/password/JWT in this file is an invented
+# fixture used to check that log redaction masks it.
+paths = [
+    '''^tests/unit/test_log_redaction\.py$''',
+]
+# Matched against the whole source line.
+regexTarget = "line"
+regexes = [
+    # RFC 6455 WebSocket handshake GUID (public protocol constant) in vendored uWSGI history
+    '''258EAFA5-E914-47DA-95CA-C5AB0DC85B11''',
+    # src/envoxy/constants.py: the a-z0-9 alphabet used to generate tokens
+    '''TOKEN_CHARSET = "abcdefghijklmnopqrstuvwxyz0123456789"''',
+]
