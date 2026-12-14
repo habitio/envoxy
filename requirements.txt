@@ -140,7 +140,7 @@ sqlalchemy==2.0.55
     #   envoxy (pyproject.toml)
 tomlkit==0.13.3
     # via pylint
-typeguard==4.4.4
+typeguard==4.7.0
     # via inflect
 typing-extensions==4.15.0
     # via
