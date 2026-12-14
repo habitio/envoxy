@@ -39,7 +39,7 @@ dependencies = [
     "isort==7.0.0",
     "orjson==3.11.9",
     "celery==5.5.3",
-    "amqp==5.3.1",
+    "amqp==5.4.2",
     "celerybeat-mongo==0.2.0",
     "inflect==7.5.0",
     "alembic==1.20.1",
