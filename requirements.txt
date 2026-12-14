@@ -99,7 +99,7 @@ orjson==3.11.9
     # via envoxy (pyproject.toml)
 packaging==26.3
     # via kombu
-paho-mqtt==2.1.0
+paho-mqtt==2.2.0
     # via envoxy (pyproject.toml)
 pika==1.3.2
     # via envoxy (pyproject.toml)
